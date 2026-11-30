@@ -71,3 +71,12 @@ def test_health(client):
 def test_unknown_route_and_method_are_problem_json(client):
     assert_problem(client.get("/v1/nothing"), 404, "NOT_FOUND")
     assert_problem(client.post("/v1/forecast"), 405, "VALIDATION")
+
+
+def test_unexpected_error_is_problem_json_500_without_the_details(client, monkeypatch):
+    def broken(*args):
+        raise RuntimeError("secret internals")
+
+    monkeypatch.setattr(client.app.state.service, "get", broken)
+    body = assert_problem(forecast(client), 500, "INTERNAL")
+    assert body["detail"] == "Internal server error"

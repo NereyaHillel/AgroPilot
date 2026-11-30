@@ -16,7 +16,9 @@ __all__ = ["app", "get_upstream"]
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Read settings once, so a missing URL stops startup instead of failing every request.
     settings = Settings()
-    app.state.upstream = Upstream(settings.registry_url, settings.weather_url, settings.upstream_timeout_seconds)
+    app.state.upstream = Upstream(
+        settings.registry_url, settings.weather_url, settings.upstream_timeout_seconds
+    )
     yield
     app.state.upstream.close()
 

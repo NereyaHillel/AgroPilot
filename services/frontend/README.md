@@ -15,6 +15,15 @@ npm run build && npm run lint
 
 Start registry-service, weather-service and planner-service first. A missing URL is reported on the page, and a service that is down is named on the page and in the status line at the foot.
 
+## UI tests
+
+```
+npx playwright install chromium   # once
+npx playwright test               # or --ui to watch every step
+```
+
+`playwright.config.ts` starts the whole stack itself on ports 13000 and 18000-18002, so a dev stack on 3000/8000-8002 is left alone. Open-Meteo is replaced by `tests/fake-open-meteo.mjs`, and registry-service gets a freshly seeded SQLite file and no S3 bucket. Needs `uv` and `sqlite3`.
+
 ## Pages
 
 - `/` farms with their plots, each linking to its page
