@@ -1,13 +1,20 @@
-import io
+"""Plot photos against moto's fake S3: no AWS account, no network.
+
+conftest's _no_real_aws strips every AWS credential and config file first, so a test that
+slips outside moto fails with NoCredentialsError instead of reaching a real bucket.
+"""
+
 from pathlib import Path
 
 import boto3
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError, NoCredentialsError
 from fastapi.testclient import TestClient
-from support import FARM_DEMO, FARM_EAST, PLOT_EAST, PLOT_NORTH, UNKNOWN_ID, database_from
+from moto import mock_aws
+from support import FARM_DEMO, FARM_EAST, PLOT_EAST, PLOT_NORTH, UNKNOWN_ID, database_from, database_from_url
 from test_errors import assert_problem
 
+import config
 import repository
 from db import connect_url, get_db
 from main import app
@@ -18,46 +25,77 @@ NORTH_KEY = f"{FARM_DEMO}/{PLOT_NORTH}/photo"
 JPEG = b"\xff\xd8\xff\xe0 fake jpeg bytes"
 PNG = b"\x89PNG\r\n\x1a\n fake png bytes"
 MAX_BYTES = 5 * 1024 * 1024
+DEAD = "http://127.0.0.1:9"  # nothing listens here: connection refused, locally
 
 
-class FakeS3:
-    """Stands in for boto3's S3 client: keeps objects in memory and records every call."""
+class ClientSpy:
+    """Wraps the real boto3.client: records the arguments of every client the app creates."""
 
-    def __init__(self) -> None:
-        self.objects: dict[tuple[str, str], tuple[bytes, str]] = {}
-        self.calls: list[str] = []
-        self.client_kwargs: list[dict] = []
-        self.error: Exception | None = None
+    def __init__(self, real) -> None:
+        self._real = real
+        self.kwargs: list[dict] = []
         self.before_put = None
 
-    def client(self, service: str, **kwargs):
+    def __call__(self, service: str, **kwargs):
         assert service == "s3"
-        self.client_kwargs.append(kwargs)
-        return self
-
-    def put_object(self, *, Bucket, Key, Body, ContentType):
-        self.calls.append("put_object")
+        self.kwargs.append(kwargs)
+        client = self._real(service, **kwargs)
         if self.before_put:
-            self.before_put()
-        if self.error:
-            raise self.error
-        self.objects[(Bucket, Key)] = (Body, ContentType)
-
-    def get_object(self, *, Bucket, Key):
-        self.calls.append("get_object")
-        if self.error:
-            raise self.error
-        return {"Body": io.BytesIO(self.objects[(Bucket, Key)][0])}
+            client.meta.events.register("before-call.s3.PutObject", lambda **_: self.before_put())
+        return client
 
 
-@pytest.fixture
-def s3(monkeypatch: pytest.MonkeyPatch) -> FakeS3:
-    fake = FakeS3()
-    monkeypatch.setattr(boto3, "client", fake.client)
+class FakeBucket:
+    def __init__(self, client, spy: ClientSpy) -> None:
+        self.client = client  # our own client, not seen by the spy
+        self.spy = spy
+
+    def objects(self) -> dict[str, tuple[bytes, str]]:
+        """Every object in the fake bucket: key -> (bytes, content type)."""
+        found = {}
+        for item in self.client.list_objects_v2(Bucket=BUCKET).get("Contents", []):
+            got = self.client.get_object(Bucket=BUCKET, Key=item["Key"])
+            found[item["Key"]] = (got["Body"].read(), got["ContentType"])
+        return found
+
+    def delete(self) -> None:
+        for key in self.objects():
+            self.client.delete_object(Bucket=BUCKET, Key=key)
+        self.client.delete_bucket(Bucket=BUCKET)
+
+
+def create_bucket(name: str):
+    client = boto3.client("s3", region_name=REGION)
+    client.create_bucket(Bucket=name, CreateBucketConfiguration={"LocationConstraint": REGION})
+    return client
+
+
+def use_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
     # TestClient is not entered as a context manager, so lifespan never sets these.
     monkeypatch.setattr(app.state, "s3_bucket", BUCKET, raising=False)
     monkeypatch.setattr(app.state, "aws_region", REGION, raising=False)
-    return fake
+
+
+@pytest.fixture
+def s3(monkeypatch: pytest.MonkeyPatch):
+    # Active for the whole test: the app creates its client per request, inside the mock.
+    with mock_aws():
+        bucket = FakeBucket(create_bucket(BUCKET), ClientSpy(boto3.client))
+        monkeypatch.setattr(boto3, "client", bucket.spy)
+        use_bucket(monkeypatch)
+        yield bucket
+
+
+@pytest.fixture(params=["unreachable", "no-credentials"])
+def broken_s3(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """No moto: real boto3 against S3 that is down, or with no credentials at all."""
+    if request.param == "unreachable":
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", DEAD)
+        monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+    use_bucket(monkeypatch)
+    return {"unreachable": EndpointConnectionError, "no-credentials": NoCredentialsError}[request.param]
 
 
 def upload(client: TestClient, data: bytes, content_type: str, plot_id: str = PLOT_NORTH):
@@ -67,6 +105,48 @@ def upload(client: TestClient, data: bytes, content_type: str, plot_id: str = PL
 def stored_row(db_url: str, plot_id: str = PLOT_NORTH):
     with connect_url(db_url) as conn:
         return repository.get_plot_photo(conn, plot_id)
+
+
+def store_row(db_url: str) -> None:
+    with connect_url(db_url) as conn:
+        repository.upsert_plot_photo(conn, PLOT_NORTH, NORTH_KEY, "image/jpeg")
+
+
+def logged_error(caplog: pytest.LogCaptureFixture, message: str) -> type[BaseException]:
+    record = next(r for r in caplog.records if message in r.getMessage())
+    return record.exc_info[0]
+
+
+# --- isolation -----------------------------------------------------------------------------
+
+
+def test_tests_cannot_reach_real_aws():
+    # .env may name the real bucket; the environment set by conftest wins over it.
+    assert config.s3_settings() == ("", None)
+    with pytest.raises(NoCredentialsError):
+        boto3.client("s3", region_name=REGION).list_buckets()
+
+
+def test_each_test_starts_without_a_cached_boto3_session():
+    # The cached session would carry an earlier test's credentials into this one (see conftest).
+    assert boto3.DEFAULT_SESSION is None
+
+
+def test_bucket_and_region_are_read_from_the_environment_at_startup(db_url, monkeypatch):
+    monkeypatch.setenv("AWS_S3_BUCKET", "startup-bucket")
+    monkeypatch.setenv("AWS_REGION", REGION)
+    monkeypatch.setattr(app.state, "s3_bucket", "", raising=False)  # undone after the test
+    monkeypatch.setattr(app.state, "aws_region", None, raising=False)
+    app.dependency_overrides[get_db] = database_from_url(db_url)
+
+    with mock_aws():
+        bucket = create_bucket("startup-bucket")
+        with TestClient(app) as client:  # runs lifespan, which reads the settings
+            response = upload(client, JPEG, "image/jpeg")
+        stored = bucket.get_object(Bucket="startup-bucket", Key=NORTH_KEY)["Body"].read()
+
+    assert response.status_code == 201
+    assert stored == JPEG
 
 
 # --- success -----------------------------------------------------------------------------
@@ -83,7 +163,7 @@ def test_upload_returns_201_with_only_spec_fields(client, s3, content_type):
 def test_upload_stores_object_under_farm_and_plot_key(client, s3, db_url):
     upload(client, JPEG, "image/jpeg")
 
-    assert s3.objects == {(BUCKET, NORTH_KEY): (JPEG, "image/jpeg")}
+    assert s3.objects() == {NORTH_KEY: (JPEG, "image/jpeg")}
     assert stored_row(db_url) == {"key": NORTH_KEY, "content_type": "image/jpeg"}
 
 
@@ -91,7 +171,7 @@ def test_s3_client_uses_configured_region_and_no_credentials(client, s3):
     upload(client, JPEG, "image/jpeg")
     client.get(f"/v1/plots/{PLOT_NORTH}/photo")
 
-    assert s3.client_kwargs == [{"region_name": REGION}, {"region_name": REGION}]
+    assert s3.spy.kwargs == [{"region_name": REGION}, {"region_name": REGION}]
 
 
 def test_get_returns_uploaded_bytes_with_content_type(client, s3):
@@ -109,13 +189,14 @@ def test_second_upload_overwrites_object_and_row(client, s3, db_url):
     response = upload(client, PNG, "image/png")
 
     assert response.status_code == 201
-    assert s3.objects == {(BUCKET, NORTH_KEY): (PNG, "image/png")}
+    assert s3.objects() == {NORTH_KEY: (PNG, "image/png")}
     assert stored_row(db_url) == {"key": NORTH_KEY, "content_type": "image/png"}
     assert client.get(f"/v1/plots/{PLOT_NORTH}/photo").content == PNG
 
 
 def test_file_of_exactly_5_mb_is_accepted(client, s3):
     assert upload(client, b"x" * MAX_BYTES, "image/jpeg").status_code == 201
+    assert s3.objects()[NORTH_KEY][0] == b"x" * MAX_BYTES
 
 
 def test_key_uses_plot_current_farm(client, s3):
@@ -123,7 +204,9 @@ def test_key_uses_plot_current_farm(client, s3):
 
     response = upload(client, JPEG, "image/jpeg")
 
-    assert response.json()["key"] == f"{FARM_EAST}/{PLOT_NORTH}/photo"
+    key = f"{FARM_EAST}/{PLOT_NORTH}/photo"
+    assert response.json()["key"] == key
+    assert s3.objects() == {key: (JPEG, "image/jpeg")}
 
 
 def test_get_uses_stored_key_after_plot_moves_farm(client, s3):
@@ -155,17 +238,18 @@ def test_deleting_plot_removes_its_photo_row(client, s3, db_url):
 
 def test_upload_to_unknown_plot_returns_404_without_s3(client, s3):
     assert_problem(upload(client, JPEG, "image/jpeg", plot_id=UNKNOWN_ID), 404, "NOT_FOUND")
-    assert s3.calls == []
+    assert s3.spy.kwargs == []
+    assert s3.objects() == {}
 
 
 def test_get_photo_of_unknown_plot_returns_404(client, s3):
     assert_problem(client.get(f"/v1/plots/{UNKNOWN_ID}/photo"), 404, "NOT_FOUND")
-    assert s3.calls == []
+    assert s3.spy.kwargs == []
 
 
 def test_get_photo_before_upload_returns_404(client, s3):
     assert_problem(client.get(f"/v1/plots/{PLOT_EAST}/photo"), 404, "NOT_FOUND")
-    assert s3.calls == []
+    assert s3.spy.kwargs == []
 
 
 def test_plot_deleted_during_upload_returns_404(client, s3, db_url):
@@ -173,7 +257,7 @@ def test_plot_deleted_during_upload_returns_404(client, s3, db_url):
         with connect_url(db_url) as conn:
             repository.delete_plot(conn, PLOT_NORTH)
 
-    s3.before_put = delete_plot
+    s3.spy.before_put = delete_plot
 
     assert_problem(upload(client, JPEG, "image/jpeg"), 404, "NOT_FOUND")
     assert stored_row(db_url) is None
@@ -195,7 +279,8 @@ def test_plot_deleted_during_upload_returns_404(client, s3, db_url):
 )
 def test_invalid_file_returns_422_without_s3(client, s3, db_url, data, content_type):
     assert_problem(upload(client, data, content_type), 422, "VALIDATION")
-    assert s3.calls == []
+    assert s3.spy.kwargs == []
+    assert s3.objects() == {}
     assert stored_row(db_url) is None
 
 
@@ -205,7 +290,7 @@ def test_missing_file_field_returns_422(client, s3):
     )
 
     assert_problem(response, 422, "VALIDATION")
-    assert s3.calls == []
+    assert s3.spy.kwargs == []
 
 
 @pytest.mark.parametrize("method", ["get", "post"])
@@ -215,50 +300,52 @@ def test_malformed_plot_id_returns_422(client, s3, method):
     response = getattr(client, method)("/v1/plots/not-a-uuid/photo", **kwargs)
 
     assert_problem(response, 422, "VALIDATION")
-    assert s3.calls == []
+    assert s3.spy.kwargs == []
 
 
 # --- 503 -----------------------------------------------------------------------------------
 
-S3_ERRORS = [
-    ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "PutObject"),
-    ClientError({"Error": {"Code": "NoSuchKey", "Message": "gone"}}, "GetObject"),
-    NoCredentialsError(),
-    EndpointConnectionError(endpoint_url="https://s3.example"),
-]
-S3_ERROR_IDS = ["access-denied", "no-such-key", "no-credentials", "endpoint"]
 
-
-@pytest.mark.parametrize("error", S3_ERRORS, ids=S3_ERROR_IDS)
-def test_s3_error_on_upload_returns_503_and_keeps_stored_key(client, s3, db_url, error, caplog):
+def test_missing_bucket_on_upload_returns_503_and_keeps_stored_key(client, s3, db_url, caplog):
     upload(client, JPEG, "image/jpeg")
-    s3.error = error
+    s3.delete()
 
     response = upload(client, PNG, "image/png")
 
     assert_problem(response, 503, "UNAVAILABLE")
     assert response.headers["retry-after"] == "5"
     assert stored_row(db_url) == {"key": NORTH_KEY, "content_type": "image/jpeg"}
-    assert "S3 upload failed" in caplog.text
+    assert issubclass(logged_error(caplog, "S3 upload failed"), ClientError)  # NoSuchBucket
 
 
-def test_s3_error_on_first_upload_stores_nothing(client, s3, db_url):
-    s3.error = NoCredentialsError()
-
-    assert_problem(upload(client, JPEG, "image/jpeg"), 503, "UNAVAILABLE")
-    assert stored_row(db_url) is None
-
-
-@pytest.mark.parametrize("error", S3_ERRORS, ids=S3_ERROR_IDS)
-def test_s3_error_on_download_returns_503(client, s3, error, caplog):
+def test_missing_object_on_download_returns_503(client, s3, caplog):
     upload(client, JPEG, "image/jpeg")
-    s3.error = error
+    s3.client.delete_object(Bucket=BUCKET, Key=NORTH_KEY)
 
     response = client.get(f"/v1/plots/{PLOT_NORTH}/photo")
 
     assert_problem(response, 503, "UNAVAILABLE")
     assert response.headers["retry-after"] == "5"
-    assert "S3 download failed" in caplog.text
+    assert issubclass(logged_error(caplog, "S3 download failed"), ClientError)  # NoSuchKey
+
+
+def test_s3_down_on_first_upload_returns_503_and_stores_nothing(client, broken_s3, db_url, caplog):
+    response = upload(client, JPEG, "image/jpeg")
+
+    assert_problem(response, 503, "UNAVAILABLE")
+    assert response.headers["retry-after"] == "5"
+    assert stored_row(db_url) is None
+    assert logged_error(caplog, "S3 upload failed") is broken_s3
+
+
+def test_s3_down_on_download_returns_503(client, broken_s3, db_url, caplog):
+    store_row(db_url)
+
+    response = client.get(f"/v1/plots/{PLOT_NORTH}/photo")
+
+    assert_problem(response, 503, "UNAVAILABLE")
+    assert response.headers["retry-after"] == "5"
+    assert logged_error(caplog, "S3 download failed") is broken_s3
 
 
 def test_s3_client_creation_error_returns_503(client, s3, monkeypatch):
@@ -272,8 +359,7 @@ def test_s3_client_creation_error_returns_503(client, s3, monkeypatch):
 
 @pytest.mark.parametrize("method", ["get", "post"])
 def test_unset_bucket_returns_503_without_s3(client, s3, db_url, method, caplog):
-    with connect_url(db_url) as conn:
-        repository.upsert_plot_photo(conn, PLOT_NORTH, NORTH_KEY, "image/jpeg")
+    store_row(db_url)
     app.state.s3_bucket = ""  # the s3 fixture removes it again after the test
     kwargs = {"files": {"file": ("photo", PNG, "image/png")}} if method == "post" else {}
 
@@ -281,7 +367,8 @@ def test_unset_bucket_returns_503_without_s3(client, s3, db_url, method, caplog)
 
     assert_problem(response, 503, "UNAVAILABLE")
     assert response.headers["retry-after"] == "5"
-    assert s3.calls == []
+    assert s3.spy.kwargs == []
+    assert s3.objects() == {}
     assert stored_row(db_url) == {"key": NORTH_KEY, "content_type": "image/jpeg"}
     assert "AWS_S3_BUCKET is not set" in caplog.text
 
@@ -294,4 +381,4 @@ def test_missing_database_returns_503(tmp_path: Path, s3, method):
     response = getattr(TestClient(app), method)(f"/v1/plots/{PLOT_NORTH}/photo", **kwargs)
 
     assert_problem(response, 503, "UNAVAILABLE")
-    assert s3.calls == []
+    assert s3.spy.kwargs == []
