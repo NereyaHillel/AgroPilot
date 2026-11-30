@@ -75,3 +75,18 @@ def test_unknown_route_is_problem_json_404(client):
 
 def test_health(client):
     assert client.get("/health").json() == {"status": "ok"}
+
+
+def test_real_upstream_from_settings_is_used_when_nothing_is_overridden(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from main import app
+
+    # Port 9 (discard) on loopback: nothing listens, so the connection is refused locally.
+    monkeypatch.setenv("REGISTRY_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("WEATHER_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("UPSTREAM_TIMEOUT_SECONDS", "1")
+    assert not app.dependency_overrides
+    with TestClient(app, raise_server_exceptions=False) as client:
+        body = assert_problem(get_plan(client), 503, "UPSTREAM_UNAVAILABLE")
+    assert "registry-service" in body["detail"]
