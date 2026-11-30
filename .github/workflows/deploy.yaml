@@ -1,0 +1,56 @@
+name: deploy
+
+# Every merge to main deploys the whole stack at that commit. Re-running an older green
+# run puts that commit back on the instance, for every service, while main stays put.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One instance and one checkout on it: deploy one run at a time, never cancel one half-way.
+concurrency:
+  group: deploy-instance
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Deploy the stack to EC2
+        uses: appleboy/ssh-action@v1.2.5
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          # Not secret: the bucket name and region. Access comes from the instance role.
+          AWS_S3_BUCKET: nereya-agropilot-photos
+          AWS_REGION: eu-north-1
+          # Lets the instance clone/fetch even if the repo is private. Sent as a header, never stored in .git/config.
+          GH_TOKEN: ${{ github.token }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ubuntu
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: POSTGRES_PASSWORD,AWS_S3_BUCKET,AWS_REGION,GH_TOKEN
+          # A clean instance installs Docker, uv and Node and builds Next.js: well past the 10m default.
+          command_timeout: 30m
+          script: |
+            set -euo pipefail
+            REPO_DIR=/home/ubuntu/AgroPilot
+
+            # Auth header for git via env vars, so the token is not in argv or on disk.
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+
+            # First run: no repo yet.
+            if [ ! -d "$REPO_DIR/.git" ]; then
+              git clone https://github.com/${{ github.repository }}.git "$REPO_DIR"
+            fi
+            cd "$REPO_DIR"
+            # This run's commit, not the tip of main: a re-run of an old deploy restores that commit.
+            git fetch origin ${{ github.sha }}
+            git reset --hard ${{ github.sha }}
+
+            # The deploy steps live in the repo, so a re-run uses the script of that same commit.
+            bash scripts/deploy.sh
