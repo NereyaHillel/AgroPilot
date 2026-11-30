@@ -1,0 +1,48 @@
+{
+  "next": [
+    {
+      "id": 900001,
+      "url": "https://github.com/advisories/FIXTURE-900001",
+      "title": "FIXTURE: high finding in next",
+      "severity": "high",
+      "vulnerable_versions": "*",
+      "cwe": [
+        "CWE-20"
+      ],
+      "cvss": {
+        "score": 7.5,
+        "vectorString": null
+      }
+    },
+    {
+      "id": 900003,
+      "url": "https://github.com/advisories/FIXTURE-900003",
+      "title": "FIXTURE: critical finding in next",
+      "severity": "critical",
+      "vulnerable_versions": "*",
+      "cwe": [
+        "CWE-20"
+      ],
+      "cvss": {
+        "score": 9.8,
+        "vectorString": null
+      }
+    }
+  ],
+  "react": [
+    {
+      "id": 900002,
+      "url": "https://github.com/advisories/FIXTURE-900002",
+      "title": "FIXTURE: moderate finding in react",
+      "severity": "moderate",
+      "vulnerable_versions": "*",
+      "cwe": [
+        "CWE-20"
+      ],
+      "cvss": {
+        "score": 5.3,
+        "vectorString": null
+      }
+    }
+  ]
+}

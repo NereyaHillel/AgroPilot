@@ -8,11 +8,17 @@ permissions:
   contents: read
 
 jobs:
-  audit:
+  # uv audit fails on any advisory; the gate fails only on critical ones and prints the rest.
+  audit-python:
+    name: audit (${{ matrix.service }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [registry-service, weather-service, planner-service]
     defaults:
       run:
-        working-directory: services/registry-service
+        working-directory: services/${{ matrix.service }}
 
     steps:
       - uses: actions/checkout@v7
@@ -20,8 +26,65 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.3
 
+      # Exit 1 means "advisories found" and is the gate's call; anything else is a real error.
       - name: Audit dependencies
-        run: uv audit --locked --preview-features audit-command
+        run: uv audit --locked --output-format json --preview-features audit-command,json-output > "$RUNNER_TEMP/audit.json" || [ $? -eq 1 ]
+
+      - name: Fail on critical advisories only
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 ../../scripts/audit/uv_audit_gate.py "$RUNNER_TEMP/audit.json"
+
+  # Proves the threshold even while the real lockfiles are clean of critical advisories.
+  audit-gate-python:
+    name: audit gate fixtures (python)
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        working-directory: scripts/audit
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.3
+
+      - name: A critical finding fails the gate
+        run: ./expect_exit.sh 1 python3 uv_audit_gate.py fixtures/uv-audit-critical.json
+
+      - name: A high finding passes the gate
+        run: ./expect_exit.sh 0 python3 uv_audit_gate.py fixtures/uv-audit-high.json
+
+      - name: The real weather-service lockfile passes the gate
+        run: |
+          (cd ../../services/weather-service && uv audit --locked --output-format json --preview-features audit-command,json-output) > "$RUNNER_TEMP/audit.json" || [ $? -eq 1 ]
+          ./expect_exit.sh 0 python3 uv_audit_gate.py "$RUNNER_TEMP/audit.json"
+
+  audit-frontend:
+    name: audit (frontend)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/frontend
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=critical
+
+      # The fixtures are served as npm's advisory response, so npm's own threshold decides.
+      - name: A critical finding fails the gate
+        run: ../../scripts/audit/expect_exit.sh 1 ../../scripts/audit/npm_audit_with_fixture.sh ../../scripts/audit/fixtures/npm-advisories-critical.json
+
+      - name: A high finding passes the gate
+        run: ../../scripts/audit/expect_exit.sh 0 ../../scripts/audit/npm_audit_with_fixture.sh ../../scripts/audit/fixtures/npm-advisories-high.json
 
   api-tests:
     name: tests (${{ matrix.service }})
