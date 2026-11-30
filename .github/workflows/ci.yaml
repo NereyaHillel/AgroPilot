@@ -86,6 +86,42 @@ jobs:
       - name: A high finding passes the gate
         run: ../../scripts/audit/expect_exit.sh 0 ../../scripts/audit/npm_audit_with_fixture.sh ../../scripts/audit/fixtures/npm-advisories-high.json
 
+  # The grower's path in a real browser. playwright.config.ts starts the whole stack,
+  # with a fake Open-Meteo and AWS pointed at a dead port.
+  ui-tests:
+    name: ui tests (playwright)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/frontend
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.3
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      # The runner has no browser.
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run UI tests
+        run: npx playwright test
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: services/frontend/playwright-report/
+
   api-tests:
     name: tests (${{ matrix.service }})
     runs-on: ubuntu-latest
