@@ -1,0 +1,13 @@
+[Unit]
+Description=AgroPilot agent-service
+After=network.target docker.service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/AgroPilot/services/agent-service
+ExecStart=/home/ubuntu/AgroPilot/services/agent-service/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8003
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

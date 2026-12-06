@@ -18,18 +18,31 @@ const SERVICE_LABEL: Record<ServiceName, string> = {
   registry: "registry-service",
   weather: "weather-service",
   planner: "planner-service",
+  agent: "agent-service",
 };
 
 /** GET a JSON document. Never cached: every page view shows current data. */
-export async function getJson<T>(
+export function getJson<T>(service: ServiceName, path: string, timeoutMs: number): Promise<T> {
+  return sendJson<T>(service, "GET", path, timeoutMs);
+}
+
+/** Call a service and read its JSON answer. Errors as for getJson. */
+export async function sendJson<T>(
   service: ServiceName,
+  method: "GET" | "POST",
   path: string,
   timeoutMs: number,
+  options: { body?: unknown; headers?: Record<string, string> } = {},
 ): Promise<T> {
   const label = SERVICE_LABEL[service];
+  const headers: Record<string, string> = { ...options.headers };
+  if (options.body !== undefined) headers["content-type"] = "application/json";
   let response: Response;
   try {
     response = await fetch(`${serviceUrl(service)}${path}`, {
+      method,
+      headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
       cache: "no-store",
       signal: AbortSignal.timeout(timeoutMs),
     });

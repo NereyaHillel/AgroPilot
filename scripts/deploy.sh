@@ -7,6 +7,7 @@
 # instance role; no AWS keys are written anywhere.
 #
 #   frontend          :3000  0.0.0.0 (the port open in the security group)
+#   agent-service     :8003  127.0.0.1 (Bedrock access from the instance role)
 #   planner-service   :8002  127.0.0.1
 #   weather-service   :8001  127.0.0.1
 #   registry-service  :8000  127.0.0.1
@@ -111,6 +112,12 @@ for i in $(seq 1 60); do
   sleep 1
 done
 
+# agent-service keeps its conversations in its own database on the same server.
+HAS_AGENT_DB="$(sudo docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc "SELECT 1 FROM pg_database WHERE datname = 'agent'")"
+if [ "$HAS_AGENT_DB" != "1" ]; then
+  sudo docker exec "$PG_CONTAINER" createdb -U "$PG_USER" agent
+fi
+
 step "registry-service"
 cd "$SERVICES/registry-service"
 "$UV" sync --locked
@@ -148,12 +155,27 @@ EOF
 restart_unit planner.service planner.service
 wait_healthy planner.service http://127.0.0.1:8002/health
 
+step "agent-service"
+cd "$SERVICES/agent-service"
+"$UV" sync --locked
+write_env .env <<EOF
+REGISTRY_URL=http://127.0.0.1:8000
+PLANNER_URL=http://127.0.0.1:8002
+DATABASE_URL=postgresql://$PG_USER:$POSTGRES_PASSWORD@127.0.0.1:5432/agent
+MODEL_ID=eu.amazon.nova-pro-v1:0
+AWS_REGION=$AWS_REGION
+UPSTREAM_TIMEOUT_SECONDS=10
+EOF
+restart_unit agent.service agent.service
+wait_healthy agent.service http://127.0.0.1:8003/health
+
 step "frontend"
 cd "$SERVICES/frontend"
 write_env .env.local <<'EOF'
 REGISTRY_URL=http://127.0.0.1:8000
 WEATHER_URL=http://127.0.0.1:8001
 PLANNER_URL=http://127.0.0.1:8002
+AGENT_URL=http://127.0.0.1:8003
 EOF
 # One production build per deploy; the unit serves it with npm run start.
 npm ci --no-audit --no-fund

@@ -3,13 +3,16 @@ import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
 import { BucketGauge } from "@/components/bucket-gauge";
+import { ChatPanel } from "@/components/chat-panel";
 import { PlanTimeline, StaleBadge } from "@/components/plan-timeline";
 import { ProblemNotice } from "@/components/problem-notice";
 import { SoilStatePicker } from "@/components/soil-state-picker";
+import { applyAdjustment, formatPercent } from "@/lib/adjust";
+import { getAdjustment } from "@/lib/agent";
 import { cropName, formatDuration, formatLongDate, formatMm, formatNumber, plotHref } from "@/lib/format";
 import { isSetupProblem, userMessage } from "@/lib/http";
 import { getPlan } from "@/lib/planner";
-import { getPlot } from "@/lib/registry";
+import { getPlot, listPlots } from "@/lib/registry";
 import { parseSoilState, type SoilState } from "@/lib/soil-state";
 import type { Plan, Plot } from "@/lib/types";
 
@@ -42,9 +45,16 @@ export default async function PlotPage({ params, searchParams }: PageProps<"/plo
     );
   }
   if (!plot) notFound();
+  // Names for the chat's Yes/No question. Without them it still works, naming "a plot".
+  const farmId = plot.farm_id;
+  const plotNames = Object.fromEntries(
+    (await listPlots().catch(() => [plot]))
+      .filter((p) => p.farm_id === farmId)
+      .map((p) => [p.id, p.name]),
+  );
 
   return (
-    <main className="mx-auto w-full max-w-5xl px-4 py-4 sm:px-6">
+    <main className="mx-auto w-full max-w-5xl px-4 pt-4 pb-28 sm:px-6">
       {back}
       <h1 className="mt-2 font-heading text-3xl font-bold leading-tight">{plot.name}</h1>
       <p className="text-sm text-muted-foreground">
@@ -66,10 +76,11 @@ export default async function PlotPage({ params, searchParams }: PageProps<"/plo
           </div>
           {/* Keyed so a new choice shows the pending state again. */}
           <Suspense key={soil} fallback={<PlanPending />}>
-            <PlanSection plotId={id} soil={soil} />
+            <PlanSection plotId={id} farmId={plot.farm_id} soil={soil} />
           </Suspense>
         </>
       )}
+      <ChatPanel farmId={plot.farm_id} soil={soil} plotNames={plotNames} />
     </main>
   );
 }
@@ -85,7 +96,9 @@ function PlanPending() {
   );
 }
 
-async function PlanSection({ plotId, soil }: { plotId: string; soil: SoilState }) {
+async function PlanSection({ plotId, farmId, soil }: { plotId: string; farmId: string; soil: SoilState }) {
+  // The chat adjustment is extra: without agent-service the plan still shows, unadjusted.
+  const adjustment = getAdjustment(farmId, plotId).catch(() => null);
   let plan: Plan;
   try {
     plan = await getPlan(plotId, soil);
@@ -114,10 +127,11 @@ async function PlanSection({ plotId, soil }: { plotId: string; soil: SoilState }
       </div>
     );
   }
-  return <PlanView plan={plan} />;
+  const percent = await adjustment;
+  return <PlanView plan={applyAdjustment(plan, percent ?? 0)} percent={percent} />;
 }
 
-function PlanView({ plan }: { plan: Plan }) {
+function PlanView({ plan, percent }: { plan: Plan; percent: number | null }) {
   const today = plan.days[0];
   const waters = today.run_minutes > 0;
   const count = plan.days.length;
@@ -150,6 +164,13 @@ function PlanView({ plan }: { plan: Plan }) {
                   ? `${formatNumber(today.litres)} litres, ${formatMm(today.need_mm)} over the plot`
                   : `Soil holds ${formatMm(today.bucket_end_mm)} of ${formatMm(plan.bucket_capacity_mm)}`}
               </p>
+              {percent === null ? (
+                <p className="mt-2 text-sm text-muted-foreground">
+                  The chat adjustment could not be read; showing the plan as computed.
+                </p>
+              ) : percent !== 0 ? (
+                <p className="mt-2 text-sm font-bold">Adjusted {formatPercent(percent)} in chat</p>
+              ) : null}
               {today.stale && (
                 <p className="mt-2">
                   <StaleBadge />
