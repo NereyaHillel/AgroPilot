@@ -15,6 +15,7 @@ import operator
 from typing import Annotated, Any, TypedDict
 
 from botocore.exceptions import BotoCoreError, ClientError
+from langfuse import Langfuse
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from psycopg_pool import ConnectionPool
@@ -145,13 +146,32 @@ def tool_calls(message: dict) -> list[dict]:
 
 # ============================ Graph ============================
 
-def build_graph(upstream: Upstream, pool: ConnectionPool, bedrock: Any, model_id: str, checkpointer: Any):
-    def converse(**kwargs: Any) -> dict:
-        try:
-            return bedrock.converse(modelId=model_id, **kwargs)
-        except (BotoCoreError, ClientError) as error:
-            logger.error("bedrock call failed: %s", error)
-            raise UpstreamUnavailable("Bedrock", "did not answer") from None
+def build_graph(
+    upstream: Upstream, pool: ConnectionPool, bedrock: Any, model_id: str, checkpointer: Any, langfuse: Langfuse
+):
+    def converse(name: str, system: list[dict], messages: list[dict], **kwargs: Any) -> dict:
+        # One generation per model call, so each step of the agent loop shows its own input,
+        # thinking, tool calls and tokens.
+        with langfuse.start_as_current_observation(
+            as_type="generation",
+            name=name,
+            model=model_id,
+            input=[{"role": "system", "content": system}, *messages],
+            metadata={"toolConfig": kwargs.get("toolConfig")},
+        ) as generation:
+            try:
+                response = bedrock.converse(modelId=model_id, system=system, messages=messages, **kwargs)
+            except (BotoCoreError, ClientError) as error:
+                logger.error("bedrock call failed: %s", error)
+                generation.update(level="ERROR", status_message=str(error))
+                raise UpstreamUnavailable("Bedrock", "did not answer") from None
+            usage = response["usage"]
+            generation.update(
+                output=response["output"]["message"],
+                usage_details={"input": usage["inputTokens"], "output": usage["outputTokens"]},
+                metadata={"stopReason": response["stopReason"], "latencyMs": response["metrics"]["latencyMs"]},
+            )
+            return response
 
     # ---- tools ----
 
@@ -167,6 +187,9 @@ def build_graph(upstream: Upstream, pool: ConnectionPool, bedrock: Any, model_id
             day["run_minutes"] = round_half_up(day["run_minutes"] * factor)
             day["litres"] = round_half_up(day["litres"] * factor)
         plan["adjustment_percent"] = percent
+        # Say which soil state the plan used: without it the model sometimes assumes it is
+        # unknown and asks the grower again.
+        plan["soil_state"] = soil
         return plan
 
     def change_emitter(state: State, plot_id: str, emitter_id: str) -> dict:
@@ -189,6 +212,7 @@ def build_graph(upstream: Upstream, pool: ConnectionPool, bedrock: Any, model_id
 
     def triage(state: State) -> dict:
         response = converse(
+            "classify-message",
             system=[{"text": TRIAGE_PROMPT}],
             messages=[state["messages"][-1]],  # only the new message
             toolConfig={"tools": [CLASSIFY], "toolChoice": {"tool": {"name": "classify"}}},
@@ -205,6 +229,7 @@ def build_graph(upstream: Upstream, pool: ConnectionPool, bedrock: Any, model_id
     def agent(state: State) -> dict:
         plots = [{key: p[key] for key in ("id", "name", "crop_id", "emitter_id")} for p in state["plots"]]
         response = converse(
+            "generate-response",
             system=[{"text": SYSTEM_PROMPT.format(plots=plots)}],
             messages=merge_roles(state["messages"]),
             toolConfig={"tools": TOOLS},
@@ -222,24 +247,35 @@ def build_graph(upstream: Upstream, pool: ConnectionPool, bedrock: Any, model_id
         results = []
         for call in tool_calls(state["messages"][-1]):
             logger.info("tool %s %s", call["name"], call["input"])
-            if call["input"].get("plot_id") not in farm_plots:
-                output = {"error": "This plot is not on the grower's farm."}
-            elif call["name"] in RISKY and not state.get("approved"):
-                output = {"error": "The grower did not confirm. Do not try again."}
-            elif call["name"] not in functions:
-                output = {"error": f"Unknown tool {call['name']}."}
-            else:
-                try:
-                    output = functions[call["name"]](state, **call["input"])
-                except ToolError as error:
-                    output = {"error": str(error)}
-                except TypeError:  # the model sent arguments the tool does not take
-                    output = {"error": "Wrong arguments for this tool."}
-                except Exception:
-                    # Every toolUse must get a toolResult, or Bedrock rejects the conversation
-                    # from then on.
-                    logger.exception("tool %s failed", call["name"])
-                    output = {"error": "This did not work because of a system error, so it may not have been saved. Tell the grower to try again later."}
+            with langfuse.start_as_current_observation(
+                as_type="tool",
+                name=call["name"],
+                input=call["input"],
+                metadata={"toolUseId": call["toolUseId"], "approved": bool(state.get("approved"))},
+            ) as observation:
+                if call["input"].get("plot_id") not in farm_plots:
+                    output = {"error": "This plot is not on the grower's farm."}
+                elif call["name"] in RISKY and not state.get("approved"):
+                    output = {"error": "The grower did not confirm. Do not try again."}
+                elif call["name"] not in functions:
+                    output = {"error": f"Unknown tool {call['name']}."}
+                else:
+                    try:
+                        output = functions[call["name"]](state, **call["input"])
+                    except ToolError as error:
+                        output = {"error": str(error)}
+                    except TypeError:  # the model sent arguments the tool does not take
+                        output = {"error": "Wrong arguments for this tool."}
+                    except Exception:
+                        # Every toolUse must get a toolResult, or Bedrock rejects the conversation
+                        # from then on.
+                        logger.exception("tool %s failed", call["name"])
+                        output = {"error": "This did not work because of a system error, so it may not have been saved. Tell the grower to try again later."}
+                observation.update(
+                    output=output,
+                    level="WARNING" if "error" in output else None,
+                    status_message=output.get("error"),
+                )
             results.append({"toolResult": {"toolUseId": call["toolUseId"], "content": [{"json": output}]}})
         # approved is per approval: reset so it never carries into a later turn.
         return {"messages": [{"role": "user", "content": results}], "approved": False}

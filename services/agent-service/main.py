@@ -9,6 +9,7 @@ from uuid import UUID
 import boto3
 from botocore.config import Config
 from fastapi import Depends, FastAPI, Header, Request
+from langfuse import Langfuse, propagate_attributes
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
 
@@ -37,6 +38,8 @@ logging.basicConfig(level=logging.INFO)
 
 # Nova writes its reasoning in <thinking> tags. The checkpoint keeps it; the grower never sees it.
 THINKING = re.compile(r"<thinking>.*?</thinking>", re.DOTALL)
+# Nova sometimes wraps its answer in <response> tags. The grower sees the answer, not the tags.
+RESPONSE_TAGS = re.compile(r"</?response>")
 
 
 @asynccontextmanager
@@ -53,10 +56,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         region_name=settings.aws_region,
         config=Config(read_timeout=60, retries={"max_attempts": 2}),
     )
+    langfuse = Langfuse(
+        public_key=settings.langfuse_public_key,
+        secret_key=settings.langfuse_secret_key,
+        base_url=settings.langfuse_base_url,
+        environment=settings.langfuse_tracing_environment,
+        tracing_enabled=bool(settings.langfuse_public_key and settings.langfuse_secret_key),
+    )
     app.state.pool = pool
     app.state.upstream = upstream
-    app.state.graph = build_graph(upstream, pool, bedrock, settings.model_id, checkpointer)
+    app.state.langfuse = langfuse
+    app.state.graph = build_graph(upstream, pool, bedrock, settings.model_id, checkpointer, langfuse)
     yield
+    langfuse.shutdown()  # sends the traces still buffered
     upstream.close()
     pool.close()
 
@@ -109,6 +121,22 @@ def _one_at_a_time(conversation: UUID) -> Iterator[None]:
         lock.release()
 
 
+@contextmanager
+def _trace_turn(langfuse: Langfuse, name: str, conversation: UUID, farm: UUID, input: Any) -> Iterator[Any]:
+    """One Langfuse trace per turn; the conversation is the session, the farm is the user."""
+    with langfuse.start_as_current_observation(as_type="agent", name=name, input=input) as turn:
+        with propagate_attributes(session_id=str(conversation), user_id=str(farm)):
+            yield turn
+
+
+def _trace_output(turn: Any, view: Conversation) -> None:
+    """The trace's output is what the grower sees: the approval asked for, or the agent's last reply."""
+    if view.pending_approval:
+        turn.update(output={"pending_approval": [call.model_dump() for call in view.pending_approval]})
+    elif view.messages and view.messages[-1].role == "agent":
+        turn.update(output=view.messages[-1].text)
+
+
 def _config(conversation: UUID) -> dict[str, Any]:
     return {"configurable": {"thread_id": str(conversation)}}
 
@@ -125,7 +153,7 @@ def _view(graph: Any, conversation: UUID) -> Conversation:
     for message in snapshot.values.get("messages", []):
         role = "grower" if message["role"] == "user" else "agent"
         for block in message["content"]:
-            text = THINKING.sub("", block.get("text", "")).strip()
+            text = RESPONSE_TAGS.sub("", THINKING.sub("", block.get("text", ""))).strip()
             if text:
                 messages.append(ChatMessage(role=role, text=text))
     pending = snapshot.interrupts[0].value if snapshot.interrupts else None
@@ -158,25 +186,38 @@ def send_message(
     with _one_at_a_time(conversation):
         if _pending(graph, conversation):
             raise ApprovalPending("Answer the pending approval first")
-        graph.invoke(
-            {
-                "messages": [{"role": "user", "content": [{"text": body.text}]}],
-                "farm_id": str(farm),
-                "soil_state": body.soil_state,
-            },
-            _config(conversation),
-        )
-        return _view(graph, conversation)
+        with _trace_turn(request.app.state.langfuse, "chat-message", conversation, farm, body.text) as turn:
+            turn.update(metadata={"soil_state": body.soil_state})
+            graph.invoke(
+                {
+                    "messages": [{"role": "user", "content": [{"text": body.text}]}],
+                    "farm_id": str(farm),
+                    "soil_state": body.soil_state,
+                },
+                _config(conversation),
+            )
+            view = _view(graph, conversation)
+            _trace_output(turn, view)
+        return view
 
 
 @app.post("/v1/conversations/{conversation_id}/approval", response_model=Conversation)
-def answer_approval(request: Request, conversation: ConversationId, body: ApprovalIn) -> Conversation:
+def answer_approval(
+    request: Request, conversation: ConversationId, farm: FarmId, body: ApprovalIn
+) -> Conversation:
     graph = request.app.state.graph
     with _one_at_a_time(conversation):
-        if not _pending(graph, conversation):
+        pending = _pending(graph, conversation)
+        if not pending:
             raise NoPendingApproval("Nothing is waiting for approval")
-        graph.invoke(Command(resume=body.answer), _config(conversation))
-        return _view(graph, conversation)
+        with _trace_turn(
+            request.app.state.langfuse, "chat-approval", conversation, farm, {"answer": body.answer}
+        ) as turn:
+            turn.update(metadata={"approval_for": pending})
+            graph.invoke(Command(resume=body.answer), _config(conversation))
+            view = _view(graph, conversation)
+            _trace_output(turn, view)
+        return view
 
 
 @app.get("/v1/plots/{plot_id}/adjustment", response_model=Adjustment)

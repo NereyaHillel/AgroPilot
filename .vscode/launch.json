@@ -24,8 +24,8 @@
       "args": [],
       "stopAtEntry": false,
       "externalConsole": false,
-      "cwd": "/home/nereya/AgroPilot/services/frontend/src/app",
-      "program": "/home/nereya/AgroPilot/services/frontend/src/app/build/Debug/outDebug",
+      "cwd": "/home/nereya/AgroPilot/services/registry-service",
+      "program": "/home/nereya/AgroPilot/services/registry-service/build/Debug/outDebug",
       "MIMode": "gdb",
       "miDebuggerPath": "gdb",
       "setupCommands": [

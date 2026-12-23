@@ -28,6 +28,9 @@ The tables are created at startup: the checkpointer's own, `conversations` and `
 | `MODEL_ID` | yes | Bedrock model. In eu-north-1 use `eu.amazon.nova-pro-v1:0`: Nova Pro is only callable there through the EU inference profile |
 | `AWS_REGION` | yes | Bedrock region |
 | `UPSTREAM_TIMEOUT_SECONDS` | no (10) | timeout of each registry or planner call |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | no | Langfuse project keys. Tracing is off unless both are set |
+| `LANGFUSE_BASE_URL` | no (`https://cloud.langfuse.com`) | Langfuse host: EU cloud, `https://us.cloud.langfuse.com`, or self-hosted |
+| `LANGFUSE_TRACING_ENVIRONMENT` | no (`development`) | `development`, `staging` or `production`, so test traces stay out of production views |
 
 ## API
 

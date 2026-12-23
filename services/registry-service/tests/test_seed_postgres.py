@@ -49,8 +49,9 @@ def test_seed_matches_sqlite_seed(pg: sqlalchemy.Connection, seeded_db: Path) ->
     seed(pg)
     with sqlite3.connect(seeded_db) as lite:
         for table in TABLES:
-            expected = lite.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
-            actual = pg.execute(text(f"SELECT * FROM {table} ORDER BY id")).fetchall()
+            # Column 1 is the primary key; plot_photos has plot_id instead of id.
+            expected = lite.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+            actual = pg.execute(text(f"SELECT * FROM {table} ORDER BY 1")).fetchall()
             assert [tuple(r) for r in actual] == expected, table
 
 
