@@ -3,6 +3,9 @@ name: ci
 on:
   pull_request:
     branches: [main]
+  # The image job pushes to Docker Hub only from main.
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -211,3 +214,76 @@ jobs:
         with:
           name: coverage-${{ matrix.service }}
           path: services/${{ matrix.service }}/htmlcov/
+
+  # A stale uv.lock or a broken Dockerfile fails here, not on the day of the deploy.
+  image:
+    name: image (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      # One broken image must not hide the results of the others.
+      fail-fast: false
+      matrix:
+        # run_args: the settings a service refuses to start without.
+        include:
+          - service: registry-service
+            port: 8000
+            path: /health
+          - service: weather-service
+            port: 8001
+            path: /health
+            run_args: --env-file .env.example
+          - service: planner-service
+            port: 8002
+            path: /health
+            run_args: --env-file .env.example
+          - service: agent-service
+            port: 8003
+            path: /health
+            run_args: >-
+              --env-file .env.example
+              --network agent-service_default
+              -e DATABASE_URL=postgresql://agent:agent@postgres:5432/agent
+          # No /health route: the home page answers even when the services behind it are down.
+          - service: frontend
+            port: 3000
+            path: /
+    defaults:
+      run:
+        working-directory: services/${{ matrix.service }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the image
+        run: docker build -t ${{ matrix.service }}:${{ github.sha }} .
+
+      # agent-service creates its tables at startup, so it needs its database.
+      - name: Start the agent database
+        if: matrix.service == 'agent-service'
+        run: docker compose up -d --wait
+
+      - name: Run the container
+        run: >-
+          docker run -d --name ${{ matrix.service }}
+          -p ${{ matrix.port }}:${{ matrix.port }}
+          ${{ matrix.run_args }}
+          ${{ matrix.service }}:${{ github.sha }}
+
+      - name: Wait for ${{ matrix.path }} (30 seconds at most)
+        run: |
+          timeout 30 bash -c 'until curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:${{ matrix.port }}${{ matrix.path }}; do sleep 1; done' || {
+            echo "::error::${{ matrix.path }} did not answer within 30 seconds"
+            docker logs ${{ matrix.service }}
+            exit 1
+          }
+
+      - name: Push to Docker Hub
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.service }}:${{ github.sha }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+          docker tag ${{ matrix.service }}:${{ github.sha }} "$IMAGE"
+          docker push "$IMAGE"
