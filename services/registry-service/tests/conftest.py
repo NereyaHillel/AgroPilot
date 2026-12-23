@@ -7,13 +7,17 @@ import boto3
 import pytest
 import sqlalchemy
 from fastapi.testclient import TestClient
+from sqlalchemy.pool import StaticPool
 from support import database_from_url
 
-from db import get_db, sqlalchemy_url
+from db import Conn, connect_url, get_db, sqlalchemy_url
 from main import app
-from seed_registry_pg import TABLES, seed
+from seed_registry_pg import SCHEMA_AND_SEED, TABLES, seed
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
+IN_MEMORY = "sqlite:///:memory:"
+# Read at import, before _no_env_file_database replaces it. A .env file is not consulted.
+SESSION_DATABASE_URL = os.environ.get("DATABASE_URL") or IN_MEMORY
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -86,6 +90,42 @@ def db_url(request: pytest.FixtureRequest) -> str:
         seed(conn)
     engine.dispose()
     return url
+
+
+def _connect_for_session(url: str) -> Conn:
+    if url != IN_MEMORY:
+        # The fixture drops tables, so never accept a development or production database.
+        name = Path(sqlalchemy.engine.make_url(url).database or "").name
+        assert "test" in name, f"refusing to drop tables in {name!r}"
+        return connect_url(url)
+    # db.connect_url only opens existing files, so repeat its SQLite settings here.
+    engine = sqlalchemy.create_engine(
+        "sqlite://", poolclass=StaticPool, isolation_level="AUTOCOMMIT"
+    )
+    conn = engine.connect()
+    conn.exec_driver_sql("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def _drop_tables(conn: Conn) -> None:
+    for table in TABLES:
+        conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.fixture
+def session() -> Iterator[Conn]:
+    """A connection to a database with empty tables: repository.py takes a Connection, not a Session."""
+    conn = _connect_for_session(SESSION_DATABASE_URL)
+    try:
+        _drop_tables(conn)
+        schema = SCHEMA_AND_SEED.partition("INSERT INTO")[0]
+        for statement in filter(str.strip, schema.split(";")):
+            conn.exec_driver_sql(statement)
+        yield conn
+        _drop_tables(conn)
+    finally:
+        conn.close()
+        conn.engine.dispose()
 
 
 @pytest.fixture

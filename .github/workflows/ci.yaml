@@ -122,6 +122,64 @@ jobs:
           name: playwright-report
           path: services/frontend/playwright-report/
 
+  # SQLite is the development database, PostgreSQL the production one: both must pass.
+  registry-tests:
+    name: tests (registry-service, ${{ matrix.database }})
+    runs-on: ubuntu-latest
+    strategy:
+      # A failure on one database must not hide the result on the other.
+      fail-fast: false
+      matrix:
+        database: [sqlite, postgres]
+    defaults:
+      run:
+        working-directory: services/registry-service
+    services:
+      postgres:
+        # An empty image name means GitHub does not start the container (the sqlite run).
+        image: ${{ matrix.database == 'postgres' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_USER: registry
+          POSTGRES_PASSWORD: registry
+          POSTGRES_DB: registry_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U registry -d registry_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.3
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      # The 100% coverage gate is here only: db.py has lines that run only on SQLite.
+      - name: Run tests with coverage (SQLite)
+        if: matrix.database == 'sqlite'
+        run: uv run --locked pytest -n auto --cov --cov-report=term --cov-report=html
+
+      # No -n: every test drops and recreates the tables of the one shared database.
+      - name: Run tests (PostgreSQL)
+        if: matrix.database == 'postgres'
+        env:
+          TEST_DATABASE_URL: postgresql://registry:registry@localhost:5432/registry_test
+          # tests/test_db.py reads this one.
+          DATABASE_URL: postgresql://registry:registry@localhost:5432/registry_test
+        run: uv run --locked pytest
+
+      - name: Upload coverage report
+        if: always() && matrix.database == 'sqlite'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-registry-service
+          path: services/registry-service/htmlcov/
+
   api-tests:
     name: tests (${{ matrix.service }})
     runs-on: ubuntu-latest
@@ -129,7 +187,7 @@ jobs:
       # One red service must not hide the results of the others.
       fail-fast: false
       matrix:
-        service: [registry-service, weather-service, planner-service]
+        service: [weather-service, planner-service]
     defaults:
       run:
         working-directory: services/${{ matrix.service }}

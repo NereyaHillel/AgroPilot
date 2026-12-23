@@ -93,7 +93,7 @@ docker compose -f docker-compose.test.yml up -d --wait
 TEST_DATABASE_URL=postgresql://registry:registry@localhost:55432/registry_test uv run pytest
 ```
 
-Each test drops and reseeds the registry tables in that database, so the database name must contain `test`. Tests never use `DATABASE_URL`. Stop the database with `docker compose -f docker-compose.test.yml down`.
+Each test drops and reseeds the registry tables in that database, so the database name must contain `test`. Only the data access tests in `tests/test_db.py` read `DATABASE_URL` (from the environment, not `.env`; default in-memory SQLite). They drop the registry tables too, so that database name must also contain `test`. Stop the database with `docker compose -f docker-compose.test.yml down`.
 
 ## Performance
 
