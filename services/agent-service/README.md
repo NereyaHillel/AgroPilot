@@ -65,5 +65,5 @@ RFC 9457 `application/problem+json` with a stable `code`: `VALIDATION` (422), `N
 - The farm id is trusted as sent. There is no authentication.
 - Escalations to the agronomist are only logged (WARNING, logger `agent`). There is no case system yet.
 - Adjustments are limited to ±30%. The limit is checked when the tool runs, after the grower's yes, as in the course graph; the database also enforces it.
-- One request at a time per conversation, with an in-process lock: run agent-service as a single process (one uvicorn worker), as `agent.service` does.
+- One request at a time per conversation, with an in-process lock: run agent-service as a single process (one uvicorn worker), as its Dockerfile does.
 - No automated tests yet.
