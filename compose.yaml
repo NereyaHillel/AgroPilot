@@ -1,0 +1,134 @@
+# A fixed name, so the volumes keep theirs whatever folder this file is in.
+name: agropilot
+
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: agropilot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: registry
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agropilot -d registry"]
+      interval: 2s
+      retries: 15
+
+  registry:
+    image: ${DOCKERHUB_USER}/registry-service:${IMAGE_TAG:-7b1588282e1ba9509d961898d9e302c550501ef1}
+    restart: unless-stopped
+    env_file: ./services/registry-service/.env
+    environment:
+      DATABASE_URL: postgresql://agropilot:${POSTGRES_PASSWORD}@db:5432/registry
+    volumes:
+      # AWS credentials for the plot photos in S3, read-only.
+      - ~/.aws:/root/.aws:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 6
+    depends_on:
+      db:
+        condition: service_healthy
+
+  weather:
+    image: ${DOCKERHUB_USER}/weather-service:${IMAGE_TAG:-7b1588282e1ba9509d961898d9e302c550501ef1}
+    restart: unless-stopped
+    env_file: ./services/weather-service/.env
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8001/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 6
+
+  planner:
+    image: ${DOCKERHUB_USER}/planner-service:${IMAGE_TAG:-7b1588282e1ba9509d961898d9e302c550501ef1}
+    restart: unless-stopped
+    env_file: ./services/planner-service/.env
+    environment:
+      REGISTRY_URL: http://registry:8000
+      WEATHER_URL: http://weather:8001
+    ports:
+      - "127.0.0.1:8002:8002"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8002/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 6
+    depends_on:
+      - registry
+      - weather
+
+  # The agent's own database: conversations and plan adjustments.
+  agent-db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: agent
+    volumes:
+      - agent-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d agent"]
+      interval: 2s
+      retries: 15
+
+  agent:
+    image: ${DOCKERHUB_USER}/agent-service:${IMAGE_TAG:-7b1588282e1ba9509d961898d9e302c550501ef1}
+    restart: unless-stopped
+    env_file: ./services/agent-service/.env
+    environment:
+      REGISTRY_URL: http://registry:8000
+      PLANNER_URL: http://planner:8002
+      DATABASE_URL: postgresql://agent:${POSTGRES_PASSWORD}@agent-db:5432/agent
+    volumes:
+      # AWS credentials for Bedrock, read-only.
+      - ~/.aws:/root/.aws:ro
+    ports:
+      - "127.0.0.1:8003:8003"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8003/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 6
+    depends_on:
+      agent-db:
+        condition: service_healthy
+      registry:
+        condition: service_started
+      planner:
+        condition: service_started
+
+  frontend:
+    image: ${DOCKERHUB_USER}/frontend:${IMAGE_TAG:-7b1588282e1ba9509d961898d9e302c550501ef1}
+    restart: unless-stopped
+    environment:
+      REGISTRY_URL: http://registry:8000
+      WEATHER_URL: http://weather:8001
+      PLANNER_URL: http://planner:8002
+      AGENT_URL: http://agent:8003
+    ports:
+      # All interfaces: the grower opens it from a phone. The only public port.
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 6
+    depends_on:
+      - registry
+      - weather
+      - planner
+      - agent
+
+volumes:
+  pgdata:
+  agent-pgdata:

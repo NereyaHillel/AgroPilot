@@ -26,7 +26,6 @@ Python, FastAPI, LangGraph, `langgraph-checkpoint-postgres` (sync `PostgresSaver
 | `schemas.py` | Request and response models |
 | `errors.py` | Problem responses (planner-service's, plus the two 409s) |
 | `docker-compose.yml` | Local PostgreSQL |
-| `agent.service` | systemd unit for EC2 |
 
 ## The graph
 
